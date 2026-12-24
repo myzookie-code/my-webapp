@@ -597,45 +597,25 @@ async function bTap(btn,p){
    2. 소리 듣고 받아쓰기 (AI 채점)
    ===================================================================== */
 const DB="https://quiz-17c55-default-rtdb.asia-southeast1.firebasedatabase.app";
-let aiKey=null, aiModels=null, aiTried=false;
-async function aiReady(){
-  if(aiKey!==null && aiModels) return true;
-  if(aiTried && !aiKey) return false;
-  aiTried=true;
-  try{ const r=await fetch(`${DB}/teacher/forestclass/apiKey.json`); aiKey= r.ok ? await r.json() : ""; }catch(e){ aiKey=""; }
-  if(!aiKey){ aiKey=""; return false; }
+/* AI 채점과 선생님 로그인은 앱스 스크립트(apps-script/Code.gs)가 맡아요.
+   API 키·관리자 비밀번호는 앱스 스크립트의 스크립트 속성에만 있고, 이 화면과 Firebase에는 없어요.
+   GAS_URL에 앱스 스크립트 웹 앱 주소(…/exec)를 넣어요. 비워 두면 AI 채점 없이 스스로 비교해요. */
+const GAS_URL="";
+function gasDev(){ let d=null; try{ d=localStorage.getItem("gs-did"); if(!d){ d=Math.random().toString(36).slice(2,12); localStorage.setItem("gs-did",d); } }catch(e){ d="none"; } return d; }
+async function gasCall(body,ms=20000){
+  if(!GAS_URL) return null;
+  const ctrl=new AbortController(), to=setTimeout(()=>ctrl.abort(),ms);
   try{
-    const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",{headers:{"x-goog-api-key":aiKey}});
-    const d=r.ok?await r.json():{};
-    const names=(d.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes("generateContent")).map(m=>String(m.name).replace(/^models\//,""))
-      .filter(n=>/flash/i.test(n)&&!/image|tts|audio|live|embed|native|thinking|exp|computer|robotics|8b/i.test(n));
-    const ver=n=>{ const m=n.match(/gemini-(\d+(?:\.\d+)?)/); return m?parseFloat(m[1]):0; };
-    names.sort((a,b)=>(/lite/i.test(b)-/lite/i.test(a))||(/preview/i.test(a)-/preview/i.test(b))||(ver(b)-ver(a)));
-    aiModels = names.length? names.slice(0,3) : ["gemini-flash-lite-latest","gemini-flash-latest"];
-  }catch(e){ aiModels=["gemini-flash-lite-latest","gemini-flash-latest"]; }
-  return true;
+    const r=await fetch(GAS_URL,{method:"POST",signal:ctrl.signal,headers:{"content-type":"text/plain;charset=utf-8"},body:JSON.stringify(Object.assign({d:gasDev()},body))});
+    clearTimeout(to); return r.ok? await r.json() : null;
+  }catch(e){ clearTimeout(to); return null; }
 }
+let aiOff=false;
+async function aiReady(){ return !!GAS_URL && !aiOff; }
 async function aiReadHand(dataUrl, len){
-  const prompt=`초등학교 1학년 어린이가 칸에 펜으로 쓴 한글 손글씨예요. ${len}글자 칸이 있어요.
-맞춤법을 고치거나 낱말을 짐작하지 말고, 보이는 글자를 쓰인 그대로 읽어 주세요. 받침이 빠졌으면 빠진 대로, 틀린 글자는 틀린 대로 적어요.
-알아볼 수 없는 칸은 "?"로 적어요. JSON 하나만 답하세요: {"text":"읽은 글자"}`;
-  const parts=[{text:prompt},{inline_data:{mime_type:"image/jpeg",data:dataUrl.split(",")[1]}}];
-  for(const model of aiModels){
-    for(const plain of [false,true]){
-      const gc={responseMimeType:"application/json",temperature:0}; if(!plain) gc.thinkingConfig=/2\.5/.test(model)?{thinkingBudget:0}:{thinkingLevel:"minimal"};
-      const ctrl=new AbortController(), to=setTimeout(()=>ctrl.abort(),12000);
-      try{
-        const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,{method:"POST",signal:ctrl.signal,headers:{"content-type":"application/json","x-goog-api-key":aiKey},body:JSON.stringify({contents:[{role:"user",parts}],generationConfig:gc})});
-        clearTimeout(to);
-        if(r.status===400 && !plain) continue;
-        if(!r.ok) break;
-        const d=await r.json(); const t=(d.candidates?.[0]?.content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||"").join("");
-        const m=t.match(/\{[\s\S]*\}/); const o=m?JSON.parse(m[0]):null;
-        if(o && typeof o.text==="string") return o.text.replace(/\s+/g,"");
-        break;
-      }catch(e){ clearTimeout(to); break; }
-    }
-  }
+  const o=await gasCall({a:"hand",img:dataUrl.split(",")[1],len});
+  if(o && o.ok && typeof o.text==="string") return o.text;
+  if(o && (o.err==="nokey"||o.err==="limit")) aiOff=true;   // 키가 없거나 오늘 상한이면 이번에는 스스로 비교
   return null;
 }
 const D={list:[],i:0,res:[],strokes:[],cur:null,penSeen:false,active:null,busy:false};
@@ -996,10 +976,10 @@ function teacherBoot(){
   if(sessionStorage.getItem("cam-auth")==="1"){ enterTeacher(); return; }
   $("#loginForm").addEventListener("submit",async e=>{
     e.preventDefault(); $("#loginMsg").textContent="확인하는 중이에요…";
-    let id="teacher", pw="1234";
-    try{ const [a,b]=await Promise.all([fetch(`${DB}/teacher/forestclass/adminId.json`).then(r=>r.json()),fetch(`${DB}/teacher/forestclass/adminPw.json`).then(r=>r.json())]); if(a) id=a; if(b) pw=b; }catch(err){}
-    if($("#tid").value.trim()===id && $("#tpw").value===pw){ try{ sessionStorage.setItem("cam-auth","1"); }catch(_){} enterTeacher(); }
-    else $("#loginMsg").textContent="아이디나 비밀번호가 달라요.";
+    if(!GAS_URL){ $("#loginMsg").textContent="앱스 스크립트 주소(GAS_URL)가 아직 없어요."; return; }
+    const o=await gasCall({a:"login",id:$("#tid").value.trim(),pw:$("#tpw").value},15000);
+    if(o && o.ok){ try{ sessionStorage.setItem("cam-auth","1"); }catch(_){} enterTeacher(); }
+    else $("#loginMsg").textContent= !o ? "연결하지 못했어요. 잠시 뒤 다시 해 보세요." : o.err==="locked" ? "여러 번 틀려서 10분 동안 잠겼어요." : o.err==="noadmin" ? "앱스 스크립트에 선생님 아이디·비밀번호가 없어요." : "아이디나 비밀번호가 달라요.";
   });
 }
 function enterTeacher(){
